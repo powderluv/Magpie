@@ -9,6 +9,8 @@ Core benchmarker for benchmark mode.
 Orchestrates benchmark execution using InferenceMAX as backend.
 """
 
+import asyncio
+import json
 import logging
 import os
 import shutil
@@ -23,6 +25,8 @@ from .inferencemax import ensure_inferencemax_available
 from .workspace import WorkspaceManager
 from .result import BenchmarkResult, ResultParser
 from .tracelens import TraceLensAnalyzer
+from .gap_analysis import GapAnalysisReport
+from .trace_processor import process_trace_directory
 
 from ...utils.gpu import detect_gpu, GPUVendor
 
@@ -42,6 +46,10 @@ class BenchmarkMode:
         config: BenchmarkConfig,
         image_config_path: Optional[str] = None,
         output_dir: str = "./results",
+        run_gap_analysis: bool = False,
+        gap_analysis_platform: str = "mi355x",
+        trace_start_pct: float = 50.0,
+        trace_end_pct: float = 55.0,
     ):
         """
         Initialize benchmark mode.
@@ -50,6 +58,10 @@ class BenchmarkMode:
             config: Benchmark configuration
             image_config_path: Path to benchmark_images.yaml
             output_dir: Base directory for results
+            run_gap_analysis: Whether to run gap analysis after benchmark
+            gap_analysis_platform: Platform for kernel categorization
+            trace_start_pct: Trace clamp start percentage (0-100)
+            trace_end_pct: Trace clamp end percentage (0-100)
         """
         self.config = config
         self.image_selector = ImageSelector(image_config_path)
@@ -58,10 +70,14 @@ class BenchmarkMode:
             framework=config.framework,
         )
         self._task_id: Optional[str] = None
+        self._run_gap_analysis = run_gap_analysis
+        self._gap_analysis_platform = gap_analysis_platform
+        self._trace_start_pct = trace_start_pct
+        self._trace_end_pct = trace_end_pct
     
-    def run(self, task_id: Optional[str] = None) -> BenchmarkResult:
+    async def run(self, task_id: Optional[str] = None) -> BenchmarkResult:
         """
-        Run benchmark.
+        Run benchmark (async to avoid blocking the MCP event loop).
         
         Args:
             task_id: Optional task identifier for container naming
@@ -115,11 +131,11 @@ class BenchmarkMode:
             runner_type=runner_type,
         )
         
-        # 7. Execute benchmark
+        # 7. Execute benchmark (async -- does not block the event loop)
         logger.info(f"Running benchmark in container with image: {docker_image}")
         logger.debug(f"Docker command: {' '.join(docker_cmd)}")
         
-        result, stdout, stderr = self._execute_benchmark(docker_cmd, workspace)
+        result, stdout, stderr = await self._execute_benchmark(docker_cmd, workspace)
         
         # 8. Collect results
         result.workspace_dir = str(workspace)
@@ -146,7 +162,6 @@ class BenchmarkMode:
             result.success = False
             result.errors.append("inferencemax_result.json not found - benchmark may have failed inside container")
             if stderr:
-                # Add last 500 chars of stderr for debugging
                 result.errors.append(f"Container stderr (last 500 chars): {stderr[-500:]}")
         
         # Validate that we got actual results
@@ -159,16 +174,19 @@ class BenchmarkMode:
             torch_trace_dir = workspace / "torch_trace"
             kernels = ResultParser.parse_torch_trace(torch_trace_dir)
             result.kernel_summary = kernels
-            # Get top 10 bottlenecks
             result.top_bottlenecks = [k.name for k in kernels[:10]]
             
-            # Run TraceLens analysis if enabled
-            # Note: TraceLens runs on the HOST (not in container) after benchmark completes.
             if self.config.profiler.tracelens.enabled:
-                tracelens_result = self._run_tracelens_analysis(
+                tracelens_result = await self._run_tracelens_analysis(
                     torch_trace_dir, workspace
                 )
                 result.tracelens_analysis = tracelens_result
+            
+            if self._run_gap_analysis:
+                gap_result = self._run_gap_analysis_report(
+                    torch_trace_dir, workspace, result
+                )
+                result.gap_analysis = gap_result
         
         # Save report
         self.workspace_mgr.save_report(result.to_dict())
@@ -212,16 +230,12 @@ class BenchmarkMode:
         # Ensure target directory exists
         target_dir.mkdir(parents=True, exist_ok=True)
         
-        # Copy all .sh scripts (don't overwrite existing)
+        # Copy all .sh scripts, overwriting Magpie-originated scripts
         for script in magpie_scripts.glob("*.sh"):
             target_file = target_dir / script.name
-            if not target_file.exists():
-                shutil.copy2(script, target_file)
-                # Make script executable
-                target_file.chmod(0o755)
-                logger.info(f"Copied Magpie script {script.name} to {target_dir}")
-            else:
-                logger.debug(f"Script {script.name} already exists in {target_dir}, skipping")
+            shutil.copy2(script, target_file)
+            target_file.chmod(0o755)
+            logger.info(f"Synced Magpie script {script.name} to {target_dir}")
     
     def _validate_results(self, result: BenchmarkResult) -> bool:
         """
@@ -310,16 +324,41 @@ class BenchmarkMode:
         env_vars["RESULT_DIR"] = "/workspace/output"
         env_vars["RUNNER_TYPE"] = runner_type
         
+        # Compute MAX_MODEL_LEN from ISL + OSL with buffer
+        isl = int(self.config.envs.get("ISL", 1024))
+        osl = int(self.config.envs.get("OSL", 512))
+        if isl >= 8192 or osl >= 8192:
+            max_model_len = isl + osl + 200
+        else:
+            max_model_len = isl + osl + 20
+        env_vars["MAX_MODEL_LEN"] = str(max_model_len)
+        
+        # Pass model-specific server args as EXTRA_VLLM_ARGS / EXTRA_SGLANG_ARGS
+        resolved = getattr(self.config, '_resolved', None)
+        if resolved is None and hasattr(self.config, 'envs'):
+            resolved = self.config.envs.get('_resolved')
+        if resolved and isinstance(resolved, dict):
+            server_args = resolved.get("server_args", {})
+            if server_args:
+                args_str = " ".join(
+                    f"--{k} {v}" if v is not True else f"--{k}"
+                    for k, v in server_args.items()
+                )
+                env_vars["EXTRA_VLLM_ARGS"] = args_str
+                env_vars["EXTRA_SGLANG_ARGS"] = args_str
+        
         # torch_profiler environment
         if self.config.profiler.torch_profiler.enabled:
             env_vars["VLLM_TORCH_PROFILER_DIR"] = "/workspace/output/torch_trace"
             env_vars["SGLANG_TORCH_PROFILER_DIR"] = "/workspace/output/torch_trace"
-
+            env_vars["ENABLE_PROFILE"] = "true"
         
         # HuggingFace token from environment
         hf_token = os.environ.get("HF_TOKEN", "")
         if hf_token:
             env_vars["HF_TOKEN"] = hf_token
+        else:
+            env_vars["HF_HUB_OFFLINE"] = "1"
         
         for key, value in env_vars.items():
             cmd.extend(["-e", f"{key}={value}"])
@@ -402,9 +441,12 @@ class BenchmarkMode:
             f"Please create the script or specify benchmark_script in config."
         )
     
-    def _execute_benchmark(self, cmd: List[str], workspace: Path) -> tuple:
+    async def _execute_benchmark(self, cmd: List[str], workspace: Path) -> tuple:
         """
-        Execute Docker benchmark command.
+        Execute Docker benchmark command asynchronously.
+
+        Uses asyncio subprocess so the MCP event loop is never blocked.
+        Streams stdout/stderr line-by-line and logs progress periodically.
         
         Args:
             cmd: Docker command
@@ -414,66 +456,103 @@ class BenchmarkMode:
             Tuple of (BenchmarkResult, stdout, stderr)
         """
         result = BenchmarkResult()
-        stdout = ""
-        stderr = ""
+        stdout_lines: List[str] = []
+        stderr_lines: List[str] = []
         
         try:
-            # Run Docker command
-            process = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.config.timeout_seconds,
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
-            
-            stdout = process.stdout or ""
-            stderr = process.stderr or ""
-            
-            # Save logs to workspace for debugging
+
+            async def _read_stream(
+                stream: asyncio.StreamReader,
+                accumulator: List[str],
+                label: str,
+            ) -> None:
+                """Read stream line-by-line without blocking the event loop."""
+                last_progress = time.time()
+                line_count = 0
+                while True:
+                    line_bytes = await stream.readline()
+                    if not line_bytes:
+                        break
+                    line = line_bytes.decode("utf-8", errors="replace").rstrip("\n")
+                    accumulator.append(line)
+                    line_count += 1
+                    now = time.time()
+                    if now - last_progress >= 30:
+                        logger.info(
+                            f"[benchmark {label}] {line_count} lines read, "
+                            f"latest: {line[:120]}"
+                        )
+                        last_progress = now
+
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        _read_stream(process.stdout, stdout_lines, "stdout"),
+                        _read_stream(process.stderr, stderr_lines, "stderr"),
+                    ),
+                    timeout=self.config.timeout_seconds,
+                )
+                returncode = await process.wait()
+            except asyncio.TimeoutError:
+                logger.error("Benchmark timed out, killing container process")
+                process.kill()
+                await process.wait()
+
+                result.errors.append(
+                    f"Benchmark timed out after {self.config.timeout_seconds}s"
+                )
+                self._save_container_logs(
+                    workspace, "\n".join(stdout_lines), "\n".join(stderr_lines)
+                )
+                await self._stop_container_async()
+                return result, "\n".join(stdout_lines), "\n".join(stderr_lines)
+
+            stdout = "\n".join(stdout_lines)
+            stderr = "\n".join(stderr_lines)
             self._save_container_logs(workspace, stdout, stderr)
-            
-            if process.returncode == 0:
+
+            if returncode == 0:
                 result.success = True
                 logger.info("Benchmark completed successfully")
             else:
                 result.success = False
-                result.errors.append(f"Docker command failed with code {process.returncode}")
+                result.errors.append(
+                    f"Docker command failed with code {returncode}"
+                )
                 if stderr:
                     result.errors.append(f"stderr: {stderr[:1000]}")
-                logger.error(f"Benchmark failed: {process.returncode}")
+                logger.error(f"Benchmark failed: {returncode}")
                 logger.error(f"stderr: {stderr[:500]}")
-            
-            # Log stdout for debugging
+
             if stdout:
                 logger.debug(f"stdout (last 500 chars): {stdout[-500:]}")
-                
-        except subprocess.TimeoutExpired as e:
-            result.errors.append(f"Benchmark timed out after {self.config.timeout_seconds}s")
-            logger.error(f"Benchmark timed out")
-            
-            # Capture partial output if available
-            if hasattr(e, 'stdout') and e.stdout:
-                stdout = e.stdout if isinstance(e.stdout, str) else e.stdout.decode()
-            if hasattr(e, 'stderr') and e.stderr:
-                stderr = e.stderr if isinstance(e.stderr, str) else e.stderr.decode()
-            
-            self._save_container_logs(workspace, stdout, stderr)
-            
-            # Try to stop the container
-            try:
-                subprocess.run(
-                    ["docker", "stop", f"magpie-benchmark-{self._task_id}"],
-                    capture_output=True,
-                    timeout=30,
-                )
-            except Exception:
-                pass
-                
+
         except Exception as e:
             result.errors.append(f"Benchmark execution error: {str(e)}")
             logger.exception(f"Benchmark execution failed: {e}")
-        
-        return result, stdout, stderr
+            stdout = "\n".join(stdout_lines)
+            stderr = "\n".join(stderr_lines)
+
+        return result, "\n".join(stdout_lines), "\n".join(stderr_lines)
+
+    async def _stop_container_async(self) -> None:
+        """Stop the benchmark Docker container without blocking."""
+        if not self._task_id:
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "stop", f"magpie-benchmark-{self._task_id}",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=30)
+        except Exception:
+            pass
     
     def _save_container_logs(self, workspace: Path, stdout: str, stderr: str) -> None:
         """
@@ -499,7 +578,7 @@ class BenchmarkMode:
         except Exception as e:
             logger.warning(f"Failed to save container logs: {e}")
     
-    def _run_tracelens_analysis(
+    async def _run_tracelens_analysis(
         self,
         torch_trace_dir: Path,
         workspace: Path,
@@ -510,6 +589,9 @@ class BenchmarkMode:
         NOTE: This runs on the HOST machine (not in container) after the
         Docker benchmark completes. TraceLens will be auto-installed from
         https://github.com/AMD-AIG-AIMA/TraceLens.git if not present.
+
+        Offloaded to a thread to avoid blocking the event loop (TraceLens
+        internally uses subprocess.run).
         
         Args:
             torch_trace_dir: Directory containing torch trace files
@@ -519,18 +601,18 @@ class BenchmarkMode:
             TraceLens analysis results dictionary
         """
         logger.info("Running TraceLens analysis on host...")
-        
-        try:
+
+        def _sync_tracelens() -> Dict[str, Any]:
             analyzer = TraceLensAnalyzer(self.config.profiler.tracelens)
-            
-            # Get number of ranks from TP config
             num_ranks = int(self.config.envs.get("TP", 8))
-            
-            results = analyzer.analyze(
+            return analyzer.analyze(
                 trace_dir=torch_trace_dir,
                 output_dir=workspace,
                 num_ranks=num_ranks,
             )
+
+        try:
+            results = await asyncio.to_thread(_sync_tracelens)
             
             if results.get("output_files"):
                 logger.info(
@@ -547,9 +629,82 @@ class BenchmarkMode:
             logger.exception(f"TraceLens analysis failed: {e}")
             return {"enabled": True, "error": str(e)}
     
+    def _run_gap_analysis_report(
+        self,
+        torch_trace_dir: Path,
+        workspace: Path,
+        result: BenchmarkResult,
+    ) -> Dict[str, Any]:
+        """
+        Run gap analysis on torch profiler traces.
+        
+        Processes traces with time-window clamping, categorizes kernels,
+        and generates a markdown report saved to the workspace.
+        """
+        logger.info(
+            f"Running gap analysis (traces: {torch_trace_dir}, "
+            f"clamp: {self._trace_start_pct}-{self._trace_end_pct}%)"
+        )
+        
+        try:
+            # Build metadata from benchmark result
+            metadata: Dict[str, Any] = {}
+            if result.throughput:
+                metadata["throughput"] = result.throughput.to_dict()
+            if result.latency:
+                metadata["latency"] = result.latency.to_dict()
+            
+            envs = self.config.envs
+            config_label = (
+                f"ISL{envs.get('ISL', '')}_OSL{envs.get('OSL', '')}"
+                f"_CONC{envs.get('CONC', '')}_TP{envs.get('TP', '')}"
+            )
+            
+            reporter = GapAnalysisReport(
+                platform=self._gap_analysis_platform,
+            )
+            
+            gap_result = reporter.analyze_from_traces(
+                trace_dir=str(torch_trace_dir),
+                start_pct=self._trace_start_pct,
+                end_pct=self._trace_end_pct,
+                model=self.config.model,
+                framework=self.config.framework,
+                config_label=config_label,
+                metadata=metadata,
+            )
+            
+            # Save markdown report
+            md_report = GapAnalysisReport.to_markdown(gap_result)
+            md_path = workspace / "gap_analysis.md"
+            with open(md_path, "w") as f:
+                f.write(md_report)
+            logger.info(f"Gap analysis markdown saved to {md_path}")
+            
+            # Save JSON
+            json_path = workspace / "gap_analysis.json"
+            with open(json_path, "w") as f:
+                json.dump(gap_result, f, indent=2, default=str)
+            
+            # Save CSV
+            csv_path = workspace / "gap_analysis"
+            GapAnalysisReport.to_csv(gap_result, csv_path)
+            
+            gap_result["report_files"] = {
+                "markdown": str(md_path),
+                "json": str(json_path),
+                "categories_csv": str(csv_path.with_suffix(".categories.csv")),
+                "kernels_csv": str(csv_path.with_suffix(".kernels.csv")),
+            }
+            
+            return gap_result
+            
+        except Exception as e:
+            logger.exception(f"Gap analysis failed: {e}")
+            return {"error": str(e)}
+    
     def cleanup(self) -> None:
-        """Clean up resources."""
-        # Stop any running container
+        """Clean up resources (sync fallback for non-async contexts)."""
         if self._task_id:
             try:
                 subprocess.run(
@@ -559,4 +714,8 @@ class BenchmarkMode:
                 )
             except Exception:
                 pass
+
+    async def cleanup_async(self) -> None:
+        """Clean up resources without blocking the event loop."""
+        await self._stop_container_async()
 

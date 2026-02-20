@@ -1,0 +1,204 @@
+# Model Registry for Magpie Benchmark Mode
+# Ported from workloads-inference-dev/.github/config/master.yaml
+#
+# Structure: model_name -> platforms -> framework -> config
+# Use resolve_model_config MCP tool to look up configurations.
+
+defaults:
+  random_range_ratio: 0.8
+
+# =============================================================================
+# Kimi K2 Models
+# =============================================================================
+
+Kimi-K2-Thinking-MXFP4:
+  hf_model: amd/Kimi-K2-Thinking-MXFP4
+  model_type: llm
+  platforms:
+    mi355x:
+      vllm:
+        image: rocm/vllm-private:mlperf_0.14_vllm
+        precision: mxfp4
+        tp: 4
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        env_vars:
+          VLLM_ROCM_USE_AITER: "1"
+          VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "0"
+        server_args:
+          trust-remote-code: true
+          attention-backend: ROCM_AITER_MLA
+          reasoning-parser: kimi_k2
+          tool-call-parser: kimi_k2
+          enable-auto-tool-choice: true
+          block-size: 1
+        default: true
+      atom:
+        image: rocm/atom:latest
+        precision: mxfp4
+        tp: 4
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        server_args:
+          kv_cache_dtype: fp8
+          trust-remote-code: true
+        default: false
+    b200:
+      vllm:
+        image: vllm/vllm-openai:v0.15.0
+        hf_model_override: nvidia/Kimi-K2-Thinking-NVFP4
+        precision: nvfp4
+        tp: 4
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        server_args:
+          trust-remote-code: true
+        default: true
+
+Kimi-K2-Thinking:
+  hf_model: moonshotai/Kimi-K2-Thinking
+  model_type: llm
+  platforms:
+    mi355x:
+      vllm:
+        image: vllm/vllm-openai-rocm:v0.14.0
+        precision: int4
+        tp: 4
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024],[8192,8]]
+        concurrency: [4,8,16,32,64]
+        env_vars:
+          VLLM_ROCM_USE_AITER: "1"
+        server_args:
+          trust-remote-code: true
+          block-size: 1
+        default: true
+
+Kimi-K2-Thinking-INT4:
+  hf_model: moonshotai/Kimi-K2-Thinking
+  model_type: llm
+  platforms:
+    mi355x:
+      sglang:
+        image: amdsiloai/sglang:v0.5.6.post2-rocm700-mi35x_kimiK2patch_started
+        precision: int4
+        tp: 8
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        env_vars:
+          SGLANG_USE_AITER: "1"
+          SGLANG_ROCM_FUSED_DECODE_MLA: "0"
+        server_args:
+          trust-remote-code: true
+          disable-radix-cache: true
+          reasoning-parser: kimi_k2
+          tool-call-parser: kimi_k2
+        default: true
+      vllm:
+        image: vllm/vllm-openai-rocm:v0.14.0
+        precision: int4
+        tp: 4
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        server_args:
+          trust-remote-code: true
+        default: false
+    b200:
+      sglang:
+        image: lmsysorg/sglang:v0.5.7
+        precision: int4
+        tp: 8
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        server_args:
+          trust-remote-code: true
+        default: true
+      vllm:
+        image: vllm/vllm-openai:v0.15.0
+        precision: int4
+        tp: 8
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        default: false
+
+# =============================================================================
+# DeepSeek Models
+# =============================================================================
+
+DeepSeek-R1-0528-FP8:
+  hf_model: deepseek-ai/DeepSeek-R1-0528
+  model_type: llm
+  platforms:
+    mi355x:
+      sglang:
+        image: amdsiloai/sglang:v0.5.6.post2-rocm700-mi35x
+        precision: fp8
+        tp: 8
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        env_vars:
+          SGLANG_USE_AITER: "1"
+        default: true
+
+DeepSeek-R1-FP8:
+  hf_model: deepseek-ai/DeepSeek-R1
+  model_type: llm
+  platforms:
+    mi355x:
+      sglang:
+        image: amdsiloai/sglang:v0.5.6.post2-rocm700-mi35x
+        precision: fp8
+        tp: 8
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        env_vars:
+          SGLANG_USE_AITER: "1"
+        default: true
+
+# =============================================================================
+# Llama Models
+# =============================================================================
+
+Llama-3-1-405B-Instruct-FP8:
+  hf_model: meta-llama/Llama-3.1-405B-Instruct-FP8
+  model_type: llm
+  platforms:
+    mi355x:
+      vllm:
+        image: rocm/vllm:rocm7.0.0_vllm_0.11.2_20251210
+        precision: fp8
+        tp: 8
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        default: true
+
+Llama-3-3-70B-Instruct-FP8:
+  hf_model: meta-llama/Llama-3.3-70B-Instruct
+  model_type: llm
+  platforms:
+    mi355x:
+      vllm:
+        image: rocm/vllm:rocm7.0.0_vllm_0.11.2_20251210
+        precision: fp8
+        tp: 4
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        default: true
+
+# =============================================================================
+# Qwen Models
+# =============================================================================
+
+Qwen3-235B-A22B-Instruct-2507-FP8:
+  hf_model: Qwen/Qwen3-235B-A22B-Instruct-2507
+  model_type: llm
+  platforms:
+    mi355x:
+      sglang:
+        image: lmsysorg/sglang:v0.5.8-rocm700-mi30x
+        precision: fp8
+        tp: 8
+        isl_osl: [[1024,1024],[1024,8192],[8192,1024]]
+        concurrency: [4,8,16,32,64]
+        env_vars:
+          SGLANG_USE_AITER: "1"
+        default: true

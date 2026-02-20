@@ -1,0 +1,57 @@
+# Kernel Categorization Patterns for Gap Analysis
+# Ported from workloads-inference-dev/.github/config/kernel_mapping.yaml
+#
+# Patterns use fnmatch-style globbing (*, ?).
+# Kernels not matching any category are classified as "other".
+
+default:
+  attention:
+    mi355x: "*attn*,*attention*,*mha*,*mla*,*reshape_and_cache*"
+    mi300x: "*attn*,*attention*,*mha*,*mla*,*reshape_and_cache*"
+    b200: "*attn*,*attention*,*mha*,*mla*,*reshape_and_cache*"
+    generic: "*attn*,*attention*,*mha*,*mla*,*reshape_and_cache*"
+  gemm:
+    mi355x: "*cijk*,*gemm*,*wvSplitK*,*kernel*stage2*,*Cijk*,*hipblaslt*,*rocblas*"
+    mi300x: "*cijk*,*gemm*,*wvSplitK*,*kernel*stage2*,*Cijk*,*hipblaslt*,*rocblas*"
+    b200: "*sm90*,*sm100*,*sm110*,*nvjet*,*gemm*,*cublas*"
+    generic: "*gemm*,*Cijk*,*cijk*,*cublas*,*hipblaslt*,*rocblas*"
+  moe:
+    mi355x: "*moe*,*MoE*,*mixture*"
+    mi300x: "*moe*,*MoE*,*mixture*"
+    b200: "*moe*,*MoE*,*mixture*"
+    generic: "*moe*,*MoE*,*mixture*"
+  norm:
+    mi355x: "*rms*,*rms*norm*,*layernorm*,*layer_norm*,*rmsnorm*"
+    mi300x: "*rms*,*rms*norm*,*layernorm*,*layer_norm*,*rmsnorm*"
+    b200: "*rms*,*rms*norm*,*layernorm*,*layer_norm*,*rmsnorm*"
+    generic: "*rms*,*rms*norm*,*layernorm*,*layer_norm*,*rmsnorm*"
+  activation:
+    mi355x: "*act*mul*,*activation*,*triton_poi*,*silu*,*gelu*,*relu*,*swiglu*"
+    mi300x: "*act*mul*,*activation*,*triton_poi*,*silu*,*gelu*,*relu*,*swiglu*"
+    b200: "*act*mul*,*activation*,*triton_poi*,*silu*,*gelu*,*relu*,*swiglu*"
+    generic: "*act*mul*,*activation*,*silu*,*gelu*,*relu*,*swiglu*"
+  comm:
+    mi355x: "*nccl*,*rccl*,*quickreduce*,*cross_device_reduce*,*allreduce*,*allgather*"
+    mi300x: "*nccl*,*rccl*,*quickreduce*,*cross_device_reduce*,*allreduce*,*allgather*"
+    b200: "*nccl*,*allreduce*,*allgather*"
+    generic: "*nccl*,*rccl*,*allreduce*,*allgather*"
+  copy:
+    mi355x: "*memcpy*,*memset*,*copy*"
+    mi300x: "*memcpy*,*memset*,*copy*"
+    b200: "*memcpy*,*memset*,*copy*"
+    generic: "*memcpy*,*memset*,*copy*"
+  quantize:
+    mi355x: "*quant*,*dequant*,*fp8*,*int8*,*mxfp4*"
+    mi300x: "*quant*,*dequant*,*fp8*,*int8*"
+    b200: "*quant*,*dequant*,*fp8*,*int8*"
+    generic: "*quant*,*dequant*,*fp8*,*int8*"
+  sampling:
+    mi355x: "*sample*,*sampling*,*topk*,*topp*,*argmax*"
+    mi300x: "*sample*,*sampling*,*topk*,*topp*,*argmax*"
+    b200: "*sample*,*sampling*,*topk*,*topp*,*argmax*"
+    generic: "*sample*,*sampling*,*topk*,*topp*,*argmax*"
+  embedding:
+    mi355x: "*embed*,*rotary*,*rope*,*position*"
+    mi300x: "*embed*,*rotary*,*rope*,*position*"
+    b200: "*embed*,*rotary*,*rope*,*position*"
+    generic: "*embed*,*rotary*,*rope*,*position*"

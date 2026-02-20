@@ -26,6 +26,11 @@ Benchmark Tools:
   - get_benchmark_result: Read detailed results from a specific benchmark run
   - compare_benchmark_reports: Compare TraceLens reports across benchmark runs
 
+Gap Analysis Tools:
+  - gap_analysis: Categorize kernels and generate gap analysis report (markdown/JSON/CSV)
+  - resolve_model_config: Resolve model name to full benchmark configuration
+  - list_registered_models: List all models in the registry
+
 Usage:
     python -m Magpie.mcp
 """
@@ -1068,7 +1073,7 @@ def create_kernel_config(
 # Tool 8: benchmark
 # =============================================================================
 @mcp.tool()
-def benchmark(
+async def benchmark(
     framework: str,
     model: str,
     precision: str = "fp8",
@@ -1128,6 +1133,7 @@ def benchmark(
         - kernel_summary: top GPU kernels by time
         - top_bottlenecks: names of top 10 bottleneck kernels
         - tracelens_analysis: TraceLens output files (if enabled)
+        - gap_analysis: kernel categorization and bottleneck report (if torch_profiler enabled)
         - workspace_dir: path to all output files
         - execution_time: total wall time in seconds
         - errors: list of error messages (if any)
@@ -1171,18 +1177,33 @@ def benchmark(
             "runner_type": runner_type,
         }
 
+        if "_resolved" in envs:
+            config_dict["_resolved"] = envs.pop("_resolved")
+
         benchmark_config = BenchmarkConfig.from_dict(config_dict)
+
+        gap_platform = "mi355x"
+        gap_trace_start = 50.0
+        gap_trace_end = 55.0
+        if extra_envs:
+            gap_platform = extra_envs.get("gap_analysis_platform", gap_platform)
+            gap_trace_start = float(extra_envs.get("trace_start_pct", gap_trace_start))
+            gap_trace_end = float(extra_envs.get("trace_end_pct", gap_trace_end))
 
         benchmarker = BenchmarkMode(
             config=benchmark_config,
             output_dir=output_dir,
+            run_gap_analysis=torch_profiler,
+            gap_analysis_platform=gap_platform,
+            trace_start_pct=gap_trace_start,
+            trace_end_pct=gap_trace_end,
         )
 
-        result = benchmarker.run()
+        result = await benchmarker.run()
 
         response = result.to_dict()
         response["summary_text"] = result.get_summary()
-        return json.dumps(response, indent=2)
+        return json.dumps(response, indent=2, default=str)
 
     except Exception as e:
         logger.exception(f"Benchmark failed: {e}")
@@ -1450,7 +1471,7 @@ def get_benchmark_result(
 # Tool 12: compare_benchmark_reports
 # =============================================================================
 @mcp.tool()
-def compare_benchmark_reports(
+async def compare_benchmark_reports(
     workspace_dirs: List[str],
     labels: Optional[List[str]] = None,
     output_dir: str = "./results/comparisons",
@@ -1478,6 +1499,7 @@ def compare_benchmark_reports(
         - run_summaries: throughput/latency summary for each run
         - errors: any errors during comparison
     """
+    import asyncio
     from ..modes.benchmark.config import TraceLensConfig
     from ..modes.benchmark.tracelens import TraceLensAnalyzer
 
@@ -1485,7 +1507,6 @@ def compare_benchmark_reports(
         if len(workspace_dirs) < 2:
             return json.dumps({"error": "At least 2 workspace directories required"})
 
-        # Validate workspaces and collect summaries
         report_dirs = []
         run_summaries = []
         for i, ws_path in enumerate(workspace_dirs):
@@ -1498,7 +1519,6 @@ def compare_benchmark_reports(
                 })
             report_dirs.append(rank0_dir)
 
-            # Collect summary for context
             summary: Dict[str, Any] = {
                 "workspace": str(ws),
                 "label": labels[i] if labels and i < len(labels) else ws.name,
@@ -1513,7 +1533,6 @@ def compare_benchmark_reports(
                 summary["latency"] = report.get("latency")
             run_summaries.append(summary)
 
-        # Create TraceLens config for comparison
         tl_config = TraceLensConfig(
             enabled=True,
             export_format=export_format,
@@ -1523,11 +1542,16 @@ def compare_benchmark_reports(
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
-        comparison = analyzer.compare_reports(
-            report_dirs=report_dirs,
-            output_dir=output_path,
-            labels=labels or [ws.name for ws in (Path(d) for d in workspace_dirs)],
-        )
+        resolved_labels = labels or [ws.name for ws in (Path(d) for d in workspace_dirs)]
+
+        def _sync_compare():
+            return analyzer.compare_reports(
+                report_dirs=report_dirs,
+                output_dir=output_path,
+                labels=resolved_labels,
+            )
+
+        comparison = await asyncio.to_thread(_sync_compare)
 
         return json.dumps({
             "success": comparison.get("error") is None,
@@ -1539,6 +1563,311 @@ def compare_benchmark_reports(
 
     except Exception as e:
         logger.exception(f"Benchmark comparison failed: {e}")
+        return json.dumps({"error": str(e)})
+
+
+# =============================================================================
+# Tool 13: gap_analysis
+# =============================================================================
+@mcp.tool()
+def gap_analysis(
+    model: Optional[str] = None,
+    framework: Optional[str] = None,
+    platform: str = "mi355x",
+    workspace_dir: Optional[str] = None,
+    trace_dir: Optional[str] = None,
+    kernel_csv: Optional[str] = None,
+    trace_data: Optional[Dict[str, Any]] = None,
+    rocprof_file: Optional[str] = None,
+    trace_start_pct: float = 50.0,
+    trace_end_pct: float = 55.0,
+    output_format: str = "markdown",
+    top_n: int = 50,
+    custom_categories: Optional[Dict[str, Any]] = None,
+    output_file: Optional[str] = None,
+) -> str:
+    """
+    General-purpose kernel gap analysis - categorize kernels and identify bottlenecks.
+
+    Accepts kernel profiling data from multiple sources and produces a categorized
+    gap analysis report matching the format used by workloads-inference-dev dashboards.
+
+    Data sources (use ONE):
+    - workspace_dir: Path to a Magpie benchmark workspace (reads traces + config automatically)
+    - trace_dir: Path to directory with torch profiler .json/.json.gz trace files
+    - kernel_csv: Path to kernel stats CSV (Name, Calls, Self CUDA total (us), Avg time (us), % Total)
+    - trace_data: Dict with 'kernel_profile' list containing kernel data
+    - rocprof_file: Path to rocprof CSV output file
+
+    Shows:
+    - Category breakdown (GEMM, attention, MoE, norm, activation, comm, etc.)
+    - Per-category: total time, % of total, kernel count, severity
+    - Top N kernels with categorization
+    - Bottleneck severity (CRITICAL/HIGH/MEDIUM/LOW)
+    - Per-category kernel detail
+
+    Args:
+        model: Model name for report header
+        framework: Framework name (vllm, sglang)
+        platform: GPU platform for kernel categorization patterns (mi355x, mi300x, b200)
+        workspace_dir: Magpie benchmark workspace directory
+        trace_dir: Directory with torch profiler trace files
+        kernel_csv: Path to kernel stats CSV file
+        trace_data: Dict with 'kernel_profile' list
+        rocprof_file: Path to rocprof CSV output
+        trace_start_pct: Trace clamp start percentage 0-100 (default: 50)
+        trace_end_pct: Trace clamp end percentage 0-100 (default: 55)
+        output_format: 'markdown', 'json', or 'csv' (default: markdown)
+        top_n: Number of top kernels to include (default: 50)
+        custom_categories: Custom category patterns {category: [patterns]}
+        output_file: Optional file path to save the report
+    """
+    from ..modes.benchmark.gap_analysis import GapAnalysisReport
+    from ..modes.benchmark.trace_processor import (
+        process_trace_directory,
+        read_kernel_stats_csv,
+    )
+
+    try:
+        reporter = GapAnalysisReport(
+            platform=platform,
+            top_n=top_n,
+        )
+
+        result = None
+        metadata: Dict[str, Any] = {}
+
+        # Source 1: Magpie benchmark workspace
+        if workspace_dir:
+            result = reporter.analyze_from_workspace(
+                workspace_dir,
+                start_pct=trace_start_pct,
+                end_pct=trace_end_pct,
+            )
+
+        # Source 2: Trace directory
+        elif trace_dir:
+            result = reporter.analyze_from_traces(
+                trace_dir,
+                start_pct=trace_start_pct,
+                end_pct=trace_end_pct,
+                model=model or "",
+                framework=framework or "",
+            )
+
+        # Source 3: Kernel stats CSV
+        elif kernel_csv:
+            result = reporter.analyze_from_csv(
+                kernel_csv,
+                model=model or "",
+                framework=framework or "",
+            )
+
+        # Source 4: trace_data dict (from other MCP tools)
+        elif trace_data and "kernel_profile" in trace_data:
+            kernel_stats = []
+            for kp in trace_data["kernel_profile"]:
+                kernel_stats.append({
+                    "name": kp.get("name", kp.get("Name", "")),
+                    "calls": int(kp.get("calls", kp.get("Calls", 0))),
+                    "self_cuda_total_us": float(
+                        kp.get("dur", kp.get("self_cuda_total_us",
+                               kp.get("DurationNs", 0) / 1000.0))
+                    ),
+                    "avg_time_us": float(kp.get("avg_time_us", 0)),
+                    "total_pct": float(kp.get("total_pct", kp.get("Percentage", 0))),
+                })
+            # Recompute percentages if not provided
+            total_time = sum(k["self_cuda_total_us"] for k in kernel_stats)
+            if total_time > 0:
+                for k in kernel_stats:
+                    if k["total_pct"] == 0:
+                        k["total_pct"] = (k["self_cuda_total_us"] / total_time) * 100.0
+                    if k["avg_time_us"] == 0 and k["calls"] > 0:
+                        k["avg_time_us"] = k["self_cuda_total_us"] / k["calls"]
+
+            result = reporter.analyze(
+                kernel_stats,
+                model=model or "",
+                framework=framework or "",
+            )
+
+        # Source 5: rocprof CSV
+        elif rocprof_file:
+            from pathlib import Path as _Path
+            kernel_stats = read_kernel_stats_csv(_Path(rocprof_file))
+            result = reporter.analyze(
+                kernel_stats,
+                model=model or "",
+                framework=framework or "",
+            )
+
+        else:
+            return json.dumps({
+                "error": "No data source provided. Use one of: workspace_dir, "
+                         "trace_dir, kernel_csv, trace_data, or rocprof_file."
+            })
+
+        if "error" in result:
+            return json.dumps(result)
+
+        # Format output
+        if output_format == "markdown":
+            md = GapAnalysisReport.to_markdown(result)
+            if output_file:
+                from pathlib import Path as _Path
+                _Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+                _Path(output_file).write_text(md)
+                result["saved_to"] = output_file
+            return md
+
+        elif output_format == "csv":
+            if output_file:
+                from pathlib import Path as _Path
+                GapAnalysisReport.to_csv(result, _Path(output_file))
+                return json.dumps({
+                    "success": True,
+                    "files": {
+                        "categories": output_file + ".categories.csv",
+                        "kernels": output_file + ".kernels.csv",
+                    },
+                    "summary": result.get("summary", {}),
+                })
+            return json.dumps(result, indent=2, default=str)
+
+        else:  # json
+            return json.dumps(result, indent=2, default=str)
+
+    except Exception as e:
+        logger.exception(f"Gap analysis failed: {e}")
+        return json.dumps({"error": str(e)})
+
+
+# =============================================================================
+# Tool 14: resolve_model_config
+# =============================================================================
+@mcp.tool()
+def resolve_model_config(
+    model_name: str,
+    platform: str = "mi355x",
+    framework: Optional[str] = None,
+    isl: int = 1024,
+    osl: int = 1024,
+    concurrency: int = 32,
+    tp: Optional[int] = None,
+) -> str:
+    """
+    Resolve a model name to a complete benchmark configuration.
+
+    Looks up the model in the Magpie model registry (configs/model_registry.yaml)
+    and returns the full configuration needed to run a benchmark, including
+    Docker image, HF model path, framework, env vars, and server arguments.
+
+    Use this to find the right settings for a model before calling benchmark().
+
+    Args:
+        model_name: Model key from registry (e.g., "Kimi-K2-Thinking-MXFP4",
+                     "DeepSeek-R1-0528-FP8", "Llama-3-1-405B-Instruct-FP8")
+        platform: Target platform ("mi355x", "mi300x", "b200", "gfx950", "gfx942")
+        framework: Optional framework override. If None, uses the model's default.
+        isl: Input sequence length (default: 1024)
+        osl: Output sequence length (default: 1024)
+        concurrency: Request concurrency (default: 32)
+        tp: Tensor parallelism override. If None, uses model default.
+
+    Returns:
+        JSON with full benchmark configuration:
+        - model_name, hf_model, model_type, platform, framework
+        - image (Docker), precision, tp, isl_osl options, concurrency options
+        - env_vars, server_args
+        - benchmark_config: ready-to-use dict for BenchmarkConfig
+    """
+    from ..modes.benchmark.model_registry import ModelRegistry
+
+    try:
+        registry = ModelRegistry()
+
+        resolved = registry.resolve(model_name, platform, framework)
+
+        benchmark_cfg = registry.to_benchmark_config_dict(
+            model_name, platform, framework,
+            isl=isl, osl=osl, concurrency=concurrency,
+            tp_override=tp,
+        )
+
+        return json.dumps({
+            "resolved": resolved,
+            "benchmark_config": benchmark_cfg,
+            "usage_hint": (
+                f"To benchmark this model, call benchmark() with:\n"
+                f"  framework='{resolved['framework']}'\n"
+                f"  model='{resolved['hf_model']}'\n"
+                f"  precision='{resolved['precision']}'\n"
+                f"  docker_image='{resolved['image']}'\n"
+                f"  tp={resolved['tp']}\n"
+                f"  input_len={isl}, output_len={osl}\n"
+                f"  concurrency={concurrency}\n"
+                f"  extra_envs={json.dumps(resolved.get('env_vars', {}))}"
+            ),
+        }, indent=2)
+
+    except KeyError as e:
+        return json.dumps({"error": str(e)})
+    except Exception as e:
+        logger.exception(f"Model config resolution failed: {e}")
+        return json.dumps({"error": str(e)})
+
+
+# =============================================================================
+# Tool 15: list_registered_models
+# =============================================================================
+@mcp.tool()
+def list_registered_models(
+    platform: Optional[str] = None,
+) -> str:
+    """
+    List all models in the Magpie model registry.
+
+    Shows available models with their supported platforms and default frameworks.
+    Use resolve_model_config() to get the full configuration for a specific model.
+
+    Args:
+        platform: Optional filter by platform (e.g., "mi355x", "b200")
+
+    Returns:
+        JSON with list of models, each with platforms and frameworks available
+    """
+    from ..modes.benchmark.model_registry import ModelRegistry
+
+    try:
+        registry = ModelRegistry()
+        models = registry.list_models()
+        result = []
+
+        for model_name in models:
+            entry: Dict[str, Any] = {"model": model_name}
+            platforms = registry.list_platforms(model_name)
+
+            if platform:
+                from ..modes.benchmark.model_registry import PLATFORM_ALIASES
+                normalized = PLATFORM_ALIASES.get(platform, platform)
+                if normalized not in platforms:
+                    continue
+
+            entry["platforms"] = {}
+            for plat in platforms:
+                frameworks = registry.list_frameworks(model_name, plat)
+                entry["platforms"][plat] = frameworks
+
+            result.append(entry)
+
+        return json.dumps({
+            "total": len(result),
+            "models": result,
+            "filter_platform": platform,
+        }, indent=2)
+
+    except Exception as e:
         return json.dumps({"error": str(e)})
 
 

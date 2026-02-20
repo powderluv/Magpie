@@ -37,12 +37,19 @@ if [ -n "$ROCR_VISIBLE_DEVICES" ]; then
 fi
 
 # vLLM optimizations for MI355X
-export VLLM_ROCM_USE_AITER=1
-export VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=1
-export VLLM_ROCM_USE_AITER_MHA=0
+export VLLM_ROCM_USE_AITER=${VLLM_ROCM_USE_AITER:-1}
+export VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=${VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION:-1}
+export VLLM_ROCM_USE_AITER_MHA=${VLLM_ROCM_USE_AITER_MHA:-0}
 
 SERVER_LOG=/workspace/server.log
 PORT=${PORT:-8888}
+
+# Build profiler args if torch profiling is enabled
+PROFILER_ARGS=""
+if [ -n "$VLLM_TORCH_PROFILER_DIR" ]; then
+  mkdir -p "$VLLM_TORCH_PROFILER_DIR"
+  echo "Torch profiler enabled: $VLLM_TORCH_PROFILER_DIR"
+fi
 
 set -x
 vllm serve $MODEL --port $PORT \
@@ -50,7 +57,8 @@ vllm serve $MODEL --port $PORT \
   --gpu-memory-utilization 0.95 \
   --max-model-len $MAX_MODEL_LEN \
   --trust-remote-code \
-  --disable-log-requests > $SERVER_LOG 2>&1 &
+  --disable-log-requests \
+  $EXTRA_VLLM_ARGS > $SERVER_LOG 2>&1 &
 
 SERVER_PID=$!
 
@@ -67,7 +75,8 @@ run_benchmark_serving \
     --num-prompts $(( $CONC * 10 )) \
     --max-concurrency "$CONC" \
     --result-filename "$RESULT_FILENAME" \
-    --result-dir /workspace/
+    --result-dir /workspace/ \
+    --server-pid "$SERVER_PID"
 
 # After throughput, run evaluation only if RUN_EVAL is true
 if [ "${RUN_EVAL}" = "true" ]; then
@@ -75,4 +84,3 @@ if [ "${RUN_EVAL}" = "true" ]; then
     append_lm_eval_summary
 fi
 set +x
-

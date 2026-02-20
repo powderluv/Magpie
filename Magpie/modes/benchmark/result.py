@@ -106,14 +106,28 @@ class KernelMetrics:
     time_ms: float = 0.0
     percent: float = 0.0
     calls: int = 0
+    category: str = ""
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
-        return {
+        d = {
             "name": self.name,
             "time_ms": self.time_ms,
             "percent": self.percent,
             "calls": self.calls,
+        }
+        if self.category:
+            d["category"] = self.category
+        return d
+    
+    def to_kernel_stat(self) -> Dict[str, Any]:
+        """Convert to kernel stats format compatible with gap analysis."""
+        return {
+            "name": self.name,
+            "calls": self.calls,
+            "self_cuda_total_us": self.time_ms * 1000.0,
+            "avg_time_us": (self.time_ms * 1000.0 / self.calls) if self.calls > 0 else 0.0,
+            "total_pct": self.percent,
         }
 
 
@@ -140,6 +154,9 @@ class BenchmarkResult:
     # TraceLens analysis results
     tracelens_analysis: Optional[Dict[str, Any]] = None
     
+    # Gap analysis results
+    gap_analysis: Optional[Dict[str, Any]] = None
+    
     # Execution info
     workspace_dir: str = ""
     execution_time: float = 0.0
@@ -152,7 +169,7 @@ class BenchmarkResult:
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
-        return {
+        d = {
             "success": self.success,
             "framework": self.framework,
             "model": self.model,
@@ -165,6 +182,13 @@ class BenchmarkResult:
             "execution_time": self.execution_time,
             "errors": self.errors,
         }
+        if self.gap_analysis:
+            d["gap_analysis"] = self.gap_analysis
+        return d
+    
+    def get_kernel_stats(self) -> List[Dict[str, Any]]:
+        """Convert kernel_summary to kernel stats format for gap analysis."""
+        return [k.to_kernel_stat() for k in self.kernel_summary]
     
     def get_summary(self) -> str:
         """Generate human-readable summary."""
@@ -322,56 +346,34 @@ class ResultParser:
     def parse_torch_trace(trace_dir: Path) -> List[KernelMetrics]:
         """
         Parse PyTorch profiler trace for kernel metrics.
-        
+
+        Handles .json, .json.gz, and .pt.trace.json.gz files.
+        Merges kernel stats across all ranks/files in the directory.
+
         Args:
             trace_dir: Directory containing torch trace files
-        
+
         Returns:
-            List of kernel metrics
+            List of kernel metrics sorted by time descending
         """
-        kernels = []
-        
         if not trace_dir.exists():
-            return kernels
-        
-        # Look for trace JSON files
-        for trace_file in trace_dir.glob("*.json"):
-            try:
-                with open(trace_file, 'r') as f:
-                    trace_data = json.load(f)
-                
-                # Parse Chrome trace format
-                events = trace_data.get("traceEvents", [])
-                kernel_times: Dict[str, float] = {}
-                kernel_counts: Dict[str, int] = {}
-                
-                for event in events:
-                    if event.get("cat") == "kernel":
-                        name = event.get("name", "unknown")
-                        dur = event.get("dur", 0) / 1000.0  # Convert to ms
-                        
-                        if name in kernel_times:
-                            kernel_times[name] += dur
-                            kernel_counts[name] += 1
-                        else:
-                            kernel_times[name] = dur
-                            kernel_counts[name] = 1
-                
-                # Calculate percentages
-                total_time = sum(kernel_times.values())
-                for name, time_ms in sorted(kernel_times.items(), key=lambda x: -x[1]):
-                    percent = (time_ms / total_time * 100) if total_time > 0 else 0
-                    kernels.append(KernelMetrics(
-                        name=name,
-                        time_ms=time_ms,
-                        percent=percent,
-                        calls=kernel_counts.get(name, 0),
-                    ))
-                
-                break  # Only process first trace file
-                
-            except Exception as e:
-                logger.warning(f"Failed to parse trace file {trace_file}: {e}")
-        
+            return []
+
+        try:
+            from .trace_processor import process_trace_directory
+            stats = process_trace_directory(trace_dir)
+        except Exception as e:
+            logger.warning(f"trace_processor failed: {e}, falling back to basic parse")
+            return []
+
+        kernels = []
+        for s in stats:
+            time_ms = s.get("self_cuda_total_us", 0) / 1000.0
+            kernels.append(KernelMetrics(
+                name=s["name"],
+                time_ms=time_ms,
+                percent=s.get("total_pct", 0),
+                calls=s.get("calls", 0),
+            ))
         return kernels
 

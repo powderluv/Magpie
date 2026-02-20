@@ -232,6 +232,9 @@ class BenchmarkConfig:
     runner_type: Optional[str] = None
     benchmark_script: Optional[str] = None
     
+    # Resolved model registry config (set by resolve_model_config flow)
+    _resolved: Optional[Dict[str, Any]] = None
+    
     def __post_init__(self):
         """Validate and set defaults."""
         # Normalize framework name
@@ -314,7 +317,7 @@ class BenchmarkConfig:
         profiler_data = data.get("profiler", {})
         profiler = ProfilerConfig.from_dict(profiler_data) if profiler_data else ProfilerConfig()
         
-        return cls(
+        cfg = cls(
             framework=data.get("framework", "sglang"),
             model=data.get("model", ""),
             precision=data.get("precision", "fp8"),
@@ -328,4 +331,6 @@ class BenchmarkConfig:
             runner_type=data.get("runner_type"),
             benchmark_script=data.get("benchmark_script"),
         )
+        cfg._resolved = data.get("_resolved")
+        return cfg
 

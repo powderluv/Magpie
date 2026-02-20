@@ -1,0 +1,79 @@
+# Example: Gap Analysis for Kimi-K2-Thinking-MXFP4 on MI355X
+#
+# This shows the end-to-end workflow an agent would follow:
+#
+# Step 1: Resolve model config
+#   resolve_model_config(
+#     model_name="Kimi-K2-Thinking-MXFP4",
+#     platform="mi355x",
+#     isl=8192, osl=8,
+#     concurrency=4
+#   )
+#   -> Returns: framework=vllm, image=rocm/vllm-private:mlperf_0.14_vllm,
+#              tp=4, env_vars={VLLM_ROCM_USE_AITER=1, ...}
+#
+# Step 2: Run benchmark with profiling
+#   benchmark(
+#     framework="vllm",
+#     model="amd/Kimi-K2-Thinking-MXFP4",
+#     precision="mxfp4",
+#     tp=4,
+#     concurrency=4,
+#     input_len=8192,
+#     output_len=8,
+#     docker_image="rocm/vllm-private:mlperf_0.14_vllm",
+#     torch_profiler=True,
+#     extra_envs={"VLLM_ROCM_USE_AITER": "1", "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS": "0"}
+#   )
+#   -> Returns: workspace_dir, throughput, latency, kernel_summary
+#
+# Step 3: Run gap analysis on the workspace
+#   gap_analysis(
+#     workspace_dir="<workspace from step 2>",
+#     platform="mi355x",
+#     trace_start_pct=50,
+#     trace_end_pct=55,
+#     output_format="markdown",
+#     output_file="/path/to/gap_analysis.md"
+#   )
+#   -> Returns: Categorized markdown report with GEMM, attention, MoE, etc.
+#
+# Alternative: Gap analysis from existing CSV
+#   gap_analysis(
+#     kernel_csv="/path/to/kernel_stats.csv",
+#     model="Kimi-K2-Thinking-MXFP4",
+#     platform="mi355x",
+#     output_format="markdown"
+#   )
+
+# Benchmark configuration (matches workloads-inference-dev master.yaml)
+framework: vllm
+model: amd/Kimi-K2-Thinking-MXFP4
+precision: mxfp4
+
+envs:
+  TP: 4
+  CONC: 4
+  ISL: 8192
+  OSL: 8
+  RANDOM_RANGE_RATIO: 0.8
+  VLLM_ROCM_USE_AITER: "1"
+  VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "0"
+
+profiler:
+  torch_profiler:
+    enabled: true
+  tracelens:
+    enabled: false
+
+docker_image: "rocm/vllm-private:mlperf_0.14_vllm"
+gpu_arch: gfx950
+timeout_seconds: 3600
+
+# Gap analysis settings
+gap_analysis:
+  platform: mi355x
+  trace_start_pct: 50
+  trace_end_pct: 55
+  output_format: markdown
+  top_n: 50

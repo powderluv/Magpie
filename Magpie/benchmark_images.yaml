@@ -8,20 +8,23 @@
 # Usage:
 #   ImageSelector automatically selects the appropriate image based on detected GPU.
 #   If the architecture is not found, an error will be raised.
+#
+# Note: Model-specific images are in configs/model_registry.yaml.
+#       These are the DEFAULT images used when no model-specific override exists.
 
 vllm:
   # AMD GPUs
   gfx942: "rocm/vllm:rocm7.0.0_vllm_0.11.2_20251210"
-  gfx950: "rocm/vllm:rocm7.0.0_vllm_0.11.2_20251210"
+  gfx950: "rocm/vllm-private:mlperf_0.14_vllm"
   # NVIDIA GPUs
-  sm_80: "vllm/vllm-openai:v0.11.2"
-  sm_90: "vllm/vllm-openai:v0.11.2"
-  sm_100: "vllm/vllm-openai:v0.11.2"
+  sm_80: "vllm/vllm-openai:v0.15.0"
+  sm_90: "vllm/vllm-openai:v0.15.0"
+  sm_100: "vllm/vllm-openai:v0.15.0"
 
 sglang:
   # AMD GPUs
   gfx942: "lmsysorg/sglang:v0.5.8-rocm700-mi30x"
-  gfx950: "lmsysorg/sglang:v0.5.8-rocm700-mi30x"
+  gfx950: "amdsiloai/sglang:v0.5.6.post2-rocm700-mi35x_kimiK2patch_started"
   # NVIDIA GPUs
   sm_80: "lmsysorg/sglang:v0.5.8-cu130-amd64-runtime"
   sm_90: "lmsysorg/sglang:v0.5.8-cu130-amd64-runtime"
